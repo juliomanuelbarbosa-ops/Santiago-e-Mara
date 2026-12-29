@@ -1,0 +1,443 @@
+﻿As Aventuras de Santiago e Mara — Update Specification (Google AI Studio)
+This technical specification details the audio optimization pipeline, modular downloadable biome mechanics, and the procedural 3D map pipeline for the Portuguese historic biome Arcos de Valdevez.
+1. Purpose & AI Studio Update Prompt
+Use the following master prompt in Google AI Studio alongside the existing base game source tree (GameState.kt, GameEngine.kt, GameScreen.kt, TouchControls.kt).
+
+
+You are an expert Android 3D Game Systems Engineer specializing in Kotlin, Jetpack Compose, and SceneView 4.80.0 (Filament runtime).
+
+
+TASK:
+Extend the existing 3D game codebase "As Aventuras de Santiago e Mara" with two major architectural features without introducing regressions or modifying core state dispatch loops:
+1. Low-Storage Audio System: Implement an Opus-based audio subsystem using Android SoundPool with runtime dynamic pitch/playback-rate modulation and a dual-stem looping layer via ExoPlayer/MediaPlayer.
+2. Procedural & Dynamic Biome Loading: Integrate a local/remote storage management pipeline capable of loading standalone glTF/GLB models dynamically from internal storage (`context.filesDir/biomes/`), falling back safely to app assets.
+3. Arcos de Valdevez Biome Hook: Wire the new `ARCOS_DE_VALDEVEZ` biome enum and its corresponding Compose SceneView node `ArcosDeValdevezMap` into `GameScreen.kt`.
+
+
+CONSTRAINTS:
+- Keep `GameState.kt` state immutability intact; append new fields with default values.
+- Do not alter the touch/gesture event pipeline in `TouchControls.kt`.
+- SceneView nodes must clean up Filament resources in `DisposableEffect` or standard Compose lifecycle callbacks.
+- All code must target compileSdk 34+, minSdk 24+, Kotlin 1.9+.
+2. Optimized Audio & FX Architecture (Low-Storage Strategy)
+Mobile distributions must strictly limit storage footprints while maintaining high-fidelity acoustics. The audio engine standardizes on the Opus codec (.opus encapsulated in .ogg or .mkv), native to Android 5.0+ (API 21+).
+Audio Encoding Guidelines
+* Music & Background Soundscapes: Stereo, 64–96 kbps VBR, 48 kHz. A standard 3-minute loop yields ~1.44 MB to 2.16 MB.
+* Sound Effects (SFX): Mono, 32–48 kbps, 24–48 kHz. Individual short clips (under 1.5 seconds) yield between 4 KB and 18 KB.
+Dynamic Pitch & Playback Modulation
+Instead of bundling distinct variations for repetitive actions, SoundPool modulates playback rate (0.5f to 2.0f). Modulating pitch along a slight normal distribution prevents auditory fatigue without requiring additional asset payload.
+
+
+class SoundEffectPlayer(private val soundPool: SoundPool, private val soundMap: Map<Int, Int>) {
+    fun playModulated(soundId: Int, baseRate: Float = 1.0f, variance: Float = 0.08f) {
+        val poolId = soundMap[soundId] ?: return
+        val randomizedRate = (baseRate + ((Math.random().toFloat() * 2f - 1f) * variance)).coerceIn(0.5f, 2.0f)
+        soundPool.play(poolId, 1.0f, 1.0f, 1, 0, randomizedRate)
+    }
+}
+Stem-Based Seamless Looping
+Atmospheric tracks are split into synchronized 45–60s loops:
+
+
+* Stem 0 (Base Bed): Rhythm section, acoustic instruments, ambient river/wind noise.
+* Stem 1 (Action Overlay): Dynamic percussion, activated during Santiago's Turbo Dash.
+* Stem 2 (Perception Overlay): Ethereal synth/harmonics, unmuted during Mara's Cool Shades Vision.
+Target Space Budget
+Package Tier
+	Components Included
+	Payload Target
+	Delivery Route
+	Base APK
+	Engine, Characters, Core FX, Village Hub Biome
+	25.0 – 35.0 MB
+	Google Play / Sideload Base
+	Biome: Arcos
+	arcos_de_valdevez.glb, 2 Music Stems, Local SFX
+	5.5 – 7.2 MB
+	Play Asset Delivery / CDN Zip
+	Biome: Peneda
+	peneda_geres.glb, Mountain Ambience Stems
+	6.0 – 8.5 MB
+	Play Asset Delivery / CDN Zip
+	Biome: Castelo
+	castelo_lindoso.glb, Stone Resonance Stems
+	4.8 – 6.5 MB
+	Play Asset Delivery / CDN Zip
+	3. Post-Install Downloadable Biome Packs
+Delivery Options
+* Option A: Play Asset Delivery (PAD): Utilizes fast-follow (downloads immediately after app install) or on-demand through the Google Play Core asset delivery APIs for .aab builds.
+* Option B: Direct CDN / GitHub Releases Downloader: Self-hosted or release-hosted .zip archives containing the scene assets, unpackaged into context.filesDir. This maintains 100% free, offline-capable sideload distribution without proprietary store services.
+AssetPackDownloader Implementation
+package com.aventuras.santiagoemara.core.assets
+
+
+import android.content.Context
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.zip.ZipInputStream
+
+
+sealed class DownloadState {
+    object Idle : DownloadState()
+    data class Progress(val percent: Float) : DownloadState()
+    object Extracting : DownloadState()
+    object Ready : DownloadState()
+    data class Error(val message: String) : DownloadState()
+}
+
+
+class AssetPackDownloader(private val context: Context) {
+
+
+    private val _downloadState = MutableStateFlow<DownloadState>(DownloadState.Idle)
+    val downloadState: StateFlow<DownloadState> = _downloadState.asStateFlow()
+
+
+    fun getBiomeFolder(biomeId: String): File {
+        return File(context.filesDir, "biomes/$biomeId")
+    }
+
+
+    fun isBiomeInstalled(biomeId: String): Boolean {
+        val folder = getBiomeFolder(biomeId)
+        return folder.exists() && (folder.list()?.isNotEmpty() == true)
+    }
+
+
+    suspend fun fetchBiomePack(biomeId: String, urlString: String) = withContext(Dispatchers.IO) {
+        if (isBiomeInstalled(biomeId)) {
+            _downloadState.value = DownloadState.Ready
+            return@withContext
+        }
+
+
+        val targetDir = getBiomeFolder(biomeId)
+        val tempZip = File(context.cacheDir, "$biomeId.temp.zip")
+
+
+        try {
+            _downloadState.value = DownloadState.Progress(0f)
+            val connection = URL(urlString).openConnection() as HttpURLConnection
+            connection.connectTimeout = 15000
+            connection.readTimeout = 30000
+            connection.connect()
+
+
+            if (connection.responseCode != HttpURLConnection.HTTP_OK) {
+                _downloadState.value = DownloadState.Error("Server returned ${connection.responseCode}")
+                return@withContext
+            }
+
+
+            val fileLength = connection.contentLength
+            val inputStream = BufferedInputStream(connection.inputStream)
+            val outputStream = FileOutputStream(tempZip)
+
+
+            val buffer = ByteArray(8192)
+            var totalRead: Long = 0
+            var count: Int
+
+
+            while (inputStream.read(buffer).also { count = it } != -1) {
+                outputStream.write(buffer, 0, count)
+                totalRead += count
+                if (fileLength > 0) {
+                    val progress = (totalRead.toFloat() / fileLength.toFloat()).coerceIn(0f, 1f)
+                    _downloadState.value = DownloadState.Progress(progress)
+                }
+            }
+
+
+            outputStream.flush()
+            outputStream.close()
+            inputStream.close()
+            connection.disconnect()
+
+
+            _downloadState.value = DownloadState.Extracting
+            unzipArchive(tempZip, targetDir)
+            tempZip.delete()
+
+
+            _downloadState.value = DownloadState.Ready
+        } catch (e: Exception) {
+            if (tempZip.exists()) tempZip.delete()
+            _downloadState.value = DownloadState.Error(e.localizedMessage ?: "Download failed")
+        }
+    }
+
+
+    private fun unzipArchive(zipFile: File, destDirectory: File) {
+        if (!destDirectory.exists()) destDirectory.mkdirs()
+        ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                val newFile = File(destDirectory, entry.name)
+                if (!newFile.canonicalPath.startsWith(destDirectory.canonicalPath)) {
+                    throw SecurityException("Zip Path Traversal detected")
+                }
+                if (entry.isDirectory) {
+                    newFile.mkdirs()
+                } else {
+                    newFile.parentFile?.mkdirs()
+                    FileOutputStream(newFile).use { fos -> zis.copyTo(fos) }
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+    }
+}
+4. Arcos de Valdevez 3D Map Biome (Free & Offline Pipeline)
+Using OpenStreetMap data combined with procedural offline Blender processing avoids continuous Google Maps API billing, eliminates per-load tile access limits, and functions entirely without network access.
+4.1 fetch_arcos_osm.py (Overpass API Downloader)
+import urllib.request
+import json
+
+
+OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+
+
+# Bounding Box: Arcos de Valdevez central historic perimeter + Rio Vez
+# Format: (south, west, north, east)
+BBOX = "41.8415,-8.4265,41.8520,-8.4110"
+
+
+OVERPASS_QUERY = f"""
+[out:json][timeout:60];
+(
+  way["building"]({BBOX});
+  relation["building"]({BBOX});
+  way["highway"]({BBOX});
+  way["waterway"]({BBOX});
+  way["natural"="water"]({BBOX});
+);
+out body;
+>;
+out skel qt;
+"""
+
+
+def fetch_osm_data():
+    req = urllib.request.Request(
+        OVERPASS_URL, 
+        data=OVERPASS_QUERY.encode('utf-8'),
+        headers={'User-Agent': 'SantiagoMaraGameEngine/1.0'}
+    )
+    with urllib.request.urlopen(req) as response:
+        payload = response.read().decode('utf-8')
+        data = json.loads(payload)
+        with open("arcos_de_valdevez.json", "w", encoding="utf-8") as out_file:
+            json.dump(data, out_file, indent=2)
+
+
+if __name__ == "__main__":
+    fetch_osm_data()
+4.2 build_arcos_blender.py (Blender 4.x/5.x Script)
+import bpy
+import json
+import math
+
+
+def setup_scene():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+
+
+def create_mat(name, rgba, roughness=0.8):
+    mat = bpy.data.materials.new(name=name)
+    mat.use_nodes = True
+    nodes = mat.node_tree.nodes
+    bsdf = nodes.get("Principled BSDF")
+    bsdf.inputs["Base Color"].default_value = rgba
+    bsdf.inputs["Roughness"].default_value = roughness
+    return mat
+
+
+def build_arcos():
+    setup_scene()
+
+
+    mat_whitewash = create_mat("MinhoWhiteWash", (0.92, 0.91, 0.88, 1.0), 0.7)
+    mat_stone = create_mat("CobblestoneGrey", (0.35, 0.35, 0.38, 1.0), 0.9)
+    mat_water = create_mat("RioVezBlue", (0.12, 0.38, 0.52, 1.0), 0.1)
+    mat_terrain = create_mat("MinhoGrassGreen", (0.28, 0.45, 0.22, 1.0), 0.8)
+
+
+    with open("arcos_de_valdevez.json", "r", encoding="utf-8") as f:
+        osm_data = json.load(f)
+
+
+    nodes = {n["id"]: (n["lat"], n["lon"]) for n in osm_data.get("elements", []) if n["type"] == "node"}
+    
+    # Regional anchor for cartesian translation
+    ref_lat, ref_lon = 41.8465, -8.4190
+    lat_scale = 111139.0
+    lon_scale = 111139.0 * math.cos(math.radians(ref_lat))
+
+
+    def project(lat, lon):
+        x = (lon - ref_lon) * lon_scale
+        y = (lat - ref_lat) * lat_scale
+        return (x, y, 0.0)
+
+
+    # Base ground plane
+    bpy.ops.mesh.primitive_plane_add(size=2000, location=(0, 0, -0.05))
+    ground = bpy.context.active_object
+    ground.name = "Terrain_Base"
+    ground.data.materials.append(mat_terrain)
+
+
+    # Extrude OSM elements
+    for elem in osm_data.get("elements", []):
+        if elem.get("type") != "way":
+            continue
+
+
+        tags = elem.get("tags", {})
+        way_nodes = [nodes[nid] for nid in elem.get("nodes", []) if nid in nodes]
+        if len(way_nodes) < 2:
+            continue
+
+
+        # Buildings
+        if "building" in tags:
+            pts = [project(lat, lon) for lat, lon in way_nodes]
+            mesh = bpy.data.meshes.new("BuildingMesh")
+            obj = bpy.data.objects.new("Building", mesh)
+            bpy.context.collection.objects.link(obj)
+
+
+            verts = [(p[0], p[1], 0.0) for p in pts]
+            faces = [list(range(len(verts)))]
+            mesh.from_pydata(verts, [], faces)
+            mesh.update()
+
+
+            obj.data.materials.append(mat_whitewash)
+            
+            # Stylized height extrusion
+            mod = obj.modifiers.new(name="Extrude", type='SOLIDIFY')
+            mod.thickness = 7.5
+            mod.offset = 1.0
+            
+        # Roads / Cobblestone paths
+        elif "highway" in tags:
+            curve_data = bpy.data.curves.new("RoadCurve", type='CURVE')
+            curve_data.dimensions = '3D'
+            spline = curve_data.splines.new('POLY')
+            spline.points.add(len(way_nodes) - 1)
+            for idx, (lat, lon) in enumerate(way_nodes):
+                x, y, _ = project(lat, lon)
+                spline.points[idx].co = (x, y, 0.02, 1.0)
+            
+            curve_obj = bpy.data.objects.new("Road", curve_data)
+            bpy.context.collection.objects.link(curve_obj)
+            curve_data.bevel_depth = 1.8
+            curve_obj.data.materials.append(mat_stone)
+
+
+        # River / Waterways
+        elif "waterway" in tags or tags.get("natural") == "water":
+            curve_data = bpy.data.curves.new("RiverCurve", type='CURVE')
+            curve_data.dimensions = '3D'
+            spline = curve_data.splines.new('POLY')
+            spline.points.add(len(way_nodes) - 1)
+            for idx, (lat, lon) in enumerate(way_nodes):
+                x, y, _ = project(lat, lon)
+                spline.points[idx].co = (x, y, 0.01, 1.0)
+            
+            river_obj = bpy.data.objects.new("River", curve_data)
+            bpy.context.collection.objects.link(river_obj)
+            curve_data.bevel_depth = 6.0
+            river_obj.data.materials.append(mat_water)
+
+
+    # Export production GLB
+    bpy.ops.export_scene.gltf(
+        filepath="arcos_de_valdevez.glb",
+        export_format='GLB',
+        use_selection=False,
+        export_apply=True
+    )
+
+
+if __name__ == "__main__":
+    build_arcos()
+4.3 ArcosMapNode.kt (Android SceneView Integration)
+package com.aventuras.santiagoemara.ui.scene
+
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalContext
+import io.github.sceneview.Scene
+import io.github.sceneview.math.Position
+import io.github.sceneview.math.Rotation
+import io.github.sceneview.math.Scale
+import io.github.sceneview.node.ModelNode
+import io.github.sceneview.rememberEngine
+import io.github.sceneview.rememberModelLoader
+import java.io.File
+
+
+@Composable
+fun ArcosDeValdevezMap(
+    biomeFolderOverride: File? = null
+) {
+    val context = LocalContext.current
+    val engine = rememberEngine()
+    val modelLoader = rememberModelLoader(engine)
+
+
+    val modelInstance = remember(biomeFolderOverride) {
+        val modelFile = if (biomeFolderOverride != null && biomeFolderOverride.exists()) {
+            File(biomeFolderOverride, "arcos_de_valdevez.glb")
+        } else {
+            null
+        }
+
+
+        if (modelFile != null && modelFile.exists()) {
+            modelLoader.createModelInstance(modelFile)
+        } else {
+            // Internal APK fallback
+            modelLoader.createModelInstance("models/arcos_de_valdevez.glb")
+        }
+    }
+
+
+    val baseNode = remember(modelInstance) {
+        modelInstance?.let { instance ->
+            ModelNode(
+                modelInstance = instance,
+                scaleToUnits = 1.0f
+            ).apply {
+                position = Position(x = 0f, y = 0f, z = 0f)
+                rotation = Rotation(x = 0f, y = 0f, z = 0f)
+                scale = Scale(1f)
+            }
+        }
+    }
+
+
+    Scene(
+        engine = engine,
+        childNodes = listOfNotNull(baseNode)
+    )
+}
+5. Integration Checklist for Google AI Studio
+1. Enum Update: Add ARCOS_DE_VALDEVEZ to the Biome enum in GameState.kt along with level bounds and checkpoint coordinates.
+2. Screen Switching: Extend GameScreen.kt to observe gameState.currentBiome and mount ArcosDeValdevezMap when the active biome matches ARCOS_DE_VALDEVEZ.
+3. Sound Subsystem: Initialize SoundPool with .opus clips for footstep/jump effects and wire modulated pitch calls into character state changes. Configure MediaPlayer or ExoPlayer for background stem loops.
+4. Storage Isolation: Use AssetPackDownloader to pull and extract packs into context.filesDir/biomes/<biomeId>/ prior to scene construction.
+5. Asset Pipeline Verification: Confirm that fetch_arcos_osm.py and build_arcos_blender.py output arcos_de_valdevez.glb directly into the assets directory or remote storage bucket.
